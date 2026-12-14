@@ -743,6 +743,15 @@ class Test extends \PHPUnit\Framework\TestCase
         $this->runDiff('85.php');
     }
 
+    public function test086()
+    {
+        $this->gtbabel->config($this->getDefaultSettings());
+        $this->gtbabel->data->editTranslation('Gr%c3%bc%c3%9fe', 'slug', 'de', 'en', 'greetings-%c3%a9');
+        $this->gtbabel->data->editTranslation('caf%c3%a9-', 'slug', 'de', 'en', 'coffee-ending');
+        $this->gtbabel->data->editTranslation('%23', 'slug', 'de', 'en', 'hash-%23');
+        $this->runDiff('86.html');
+    }
+
     public function test_string_detection()
     {
         $should_translate = ['Haus', 'Sending...', 'ब्लॉग'];

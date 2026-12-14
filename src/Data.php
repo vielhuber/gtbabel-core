@@ -41,7 +41,7 @@ class Data
         /* we store null values as the empty string "" */
         /* furthermore unique indexes (for using INSERT OR REPLACE later on) show a lot of caveats */
         /* one is mainly, that mysql supports only a limited length for the unique index */
-        /* therefore we call delete_duplicates() after inserting and don't have to add indexes */
+        /* therefore we remove duplicates after inserting and don't have to add indexes */
         $this->db = new dbhelper();
         $db_settings = $this->settings->get('database');
         $this->table = $db_settings['table'];
@@ -138,28 +138,70 @@ class Data
                 );
                 $count = count($result);
                 foreach ($result as $result__value) {
-                    // we never change the encoding of strings (after grabbing from code, translation etc.)
-                    // reason: sometimes, "<" must be encoded (if its part of html); sometimes, " must be encoded (if its part of an attribute)
-                    // domdocument knows and considers all of this
-                    // it's not a problem, if the strings land encoded inside the database (it's necessary!)
-                    // however, when looking up existing strings, we always use the decoded version in order
-                    // to prevent annoying duplicates in the database
-                    $this->data['cache'][$result__value['lng_source'] ?? ''][$result__value['lng_target'] ?? ''][
-                        $result__value['context'] ?? ''
-                    ][html_entity_decode($result__value['str'])] = $result__value['trans'];
-                    $this->data['cache_reverse'][$result__value['lng_source'] ?? ''][
-                        $result__value['lng_target'] ?? ''
-                    ][$result__value['context'] ?? ''][html_entity_decode($result__value['trans'])] =
-                        $result__value['str'];
-                    $this->data['checked_strings'][$result__value['lng_source'] ?? ''][
-                        $result__value['lng_target'] ?? ''
-                    ][$result__value['context'] ?? ''][html_entity_decode($result__value['str'])] =
-                        $result__value['checked'] == '1' ? true : false;
+                    $source = $result__value['lng_source'] ?? '';
+                    $target = $result__value['lng_target'] ?? '';
+                    $context = $result__value['context'] ?? '';
+                    $key = $this->translationKey($result__value['str'], $context);
+                    $reverseKey = $this->translationKey($result__value['trans'], $context);
+                    $previous = $this->data['cache'][$source][$target][$context][$key] ?? '';
+                    if ($context === 'slug' && $previous !== '' && strpbrk($key, "/?# \t\r\n") === false) {
+                        if (
+                            $result__value['trans'] !== '' &&
+                            $this->translationKey($previous, $context) !== $reverseKey
+                        ) {
+                            $this->log->generalLog('Conflicting source slug', $source, $target, $key);
+                        }
+                    } else {
+                        $this->data['cache'][$source][$target][$context][$key] = $result__value['trans'];
+                        $this->data['checked_strings'][$source][$target][$context][$key] =
+                            $result__value['checked'] == '1';
+                    }
+
                     $lastId = $result__value['id'];
+                    if ($context === 'slug' && $reverseKey === '') {
+                        // An empty target can have more than one source.
+                        $this->data['cache_reverse'][$source][$target][$context][''][$key] = $result__value['str'];
+                        continue;
+                    }
+                    $previous = $this->data['cache_reverse'][$source][$target][$context][$reverseKey] ?? null;
+                    if (
+                        $context === 'slug' &&
+                        $reverseKey !== '' &&
+                        strpbrk($reverseKey, "/?# \t\r\n") === false &&
+                        $previous !== null
+                    ) {
+                        if ($previous !== false && $this->translationKey($previous, $context) !== $key) {
+                            $this->log->generalLog('Conflicting translated slug', $source, $target, $reverseKey);
+                            $this->data['cache_reverse'][$source][$target][$context][$reverseKey] = false;
+                        }
+                    } else {
+                        $this->data['cache_reverse'][$source][$target][$context][$reverseKey] = $result__value['str'];
+                    }
                 }
                 unset($result, $result__value);
             } while ($count === 1000);
         }
+    }
+
+    private function translationKey(string $str, ?string $context): string
+    {
+        $str = html_entity_decode($str);
+        if ($context !== 'slug' || strpbrk($str, "/?# \t\r\n") !== false || preg_match('/%(?![0-9a-f]{2})/i', $str)) {
+            return $str;
+        }
+
+        return preg_replace_callback(
+            '/%[0-9a-f]{2}|[\x80-\xff]/i',
+            static function ($match) {
+                $value = $match[0];
+                if ($value[0] !== '%') {
+                    return rawurlencode($value);
+                }
+                $decoded = rawurldecode($value);
+                return preg_match('/^[a-z0-9._~-]$/iD', $decoded) ? $decoded : strtoupper($value);
+            },
+            $str
+        );
     }
 
     function saveCacheToDatabase($set_discovered_last_url = true)
@@ -234,15 +276,41 @@ class Data
                 $query .= implode(',', $query_q);
                 $this->db->query($query, $query_a);
             }
-            $this->db->delete_duplicates(
-                $this->table,
-                ['str', 'context', 'lng_source', 'lng_target'],
-                true,
-                [
-                    'id' => 'desc'
-                ],
-                true
-            );
+            $columns = ['str', 'context', 'lng_source', 'lng_target'];
+            if ($this->db->connect->engine === 'mysql') {
+                $columns = array_map(fn($column) => 'MD5(' . $column . ')', $columns);
+            }
+            $columns = implode(', ', $columns);
+            $contextColumn = $this->db->connect->engine === 'mysql' ? $this->caseSensitiveCol('context') : 'context';
+            // Distinct published slugs can be aliases for the same source.
+            do {
+                $deleted = $this->db->query(
+                    'DELETE FROM ' .
+                        $this->table .
+                        ' WHERE id IN (SELECT id FROM (
+                        SELECT MIN(id) AS id FROM ' .
+                        $this->table .
+                        ' GROUP BY ' .
+                        $columns .
+                        ', CASE WHEN ' .
+                        $contextColumn .
+                        ' = ? THEN ' .
+                        ($this->db->connect->engine === 'mysql' ? 'MD5(trans)' : 'trans') .
+                        ' END HAVING COUNT(*) > 1
+                        UNION ALL
+                        SELECT MIN(CASE WHEN LENGTH(trans) = 0 THEN id END) FROM ' .
+                        $this->table .
+                        ' WHERE ' .
+                        $contextColumn .
+                        ' = ? GROUP BY ' .
+                        $columns .
+                        ' HAVING MIN(LENGTH(trans)) = 0 AND MAX(LENGTH(trans)) > 0
+                    ) AS duplicates)',
+                    'slug',
+                    'slug'
+                );
+            } while ($deleted > 0);
+            unset($this->data['save']['insert']);
         }
         if (!empty($this->data['save']['discovered'])) {
             $batch_size = 100;
@@ -314,26 +382,18 @@ class Data
 
     function getExistingTranslationFromCache($str, $lng_source, $lng_target, ?string $context = null, &$meta = [])
     {
-        // track discovered strings
-        $this->trackDiscovered($str, $lng_source, $lng_target, $context);
-        // lookup actual string
-        if (
-            $str === '' ||
-            $str === null ||
-            !array_key_exists($lng_source, $this->data['cache']) ||
-            !array_key_exists($lng_target, $this->data['cache'][$lng_source]) ||
-            !array_key_exists($context ?? '', $this->data['cache'][$lng_source][$lng_target]) ||
-            !array_key_exists(
-                html_entity_decode($str),
-                $this->data['cache'][$lng_source][$lng_target][$context ?? '']
-            ) ||
-            $this->data['cache'][$lng_source][$lng_target][$context ?? ''][html_entity_decode($str)] === ''
-        ) {
+        $key = $this->translationKey((string) $str, $context);
+        $return = $this->data['cache'][$lng_source][$lng_target][$context ?? ''][$key] ?? false;
+        if ($str === '' || $str === null || $return === '') {
             $return = false;
-        } else {
-            $return = $this->data['cache'][$lng_source][$lng_target][$context ?? ''][html_entity_decode($str)];
         }
-        // enhance meta
+        if ($context === 'slug' && $return !== false) {
+            $source = $this->getExistingTranslationReverseFromCache($return, $lng_source, $lng_target, $context);
+            if ($source !== false && $this->translationKey($source, $context) === $key) {
+                $str = $source;
+            }
+        }
+        $this->trackDiscovered($str, $lng_source, $lng_target, $context);
         $meta[] = [
             'str' => $str,
             'lng_source' => $lng_source,
@@ -346,21 +406,36 @@ class Data
 
     function getExistingTranslationReverseFromCache($str, $lng_source, $lng_target, ?string $context = null)
     {
-        if (
-            $str === '' ||
-            $str === null ||
-            !array_key_exists($lng_source, $this->data['cache_reverse']) ||
-            !array_key_exists($lng_target, $this->data['cache_reverse'][$lng_source]) ||
-            !array_key_exists($context ?? '', $this->data['cache_reverse'][$lng_source][$lng_target]) ||
-            !array_key_exists(
-                html_entity_decode($str),
-                $this->data['cache_reverse'][$lng_source][$lng_target][$context ?? '']
-            ) ||
-            $this->data['cache_reverse'][$lng_source][$lng_target][$context ?? ''][html_entity_decode($str)] === ''
-        ) {
+        if ($str === '' || $str === null) {
             return false;
         }
-        return $this->data['cache_reverse'][$lng_source][$lng_target][$context ?? ''][html_entity_decode($str)];
+        $source =
+            $this->data['cache_reverse'][$lng_source][$lng_target][$context ?? ''][
+                $this->translationKey((string) $str, $context)
+            ] ?? '';
+        if ($context === 'slug' && $source === false) {
+            if ($this->db === null) {
+                return false;
+            }
+            $sources = $this->db->fetch_col(
+                'SELECT str FROM ' .
+                    $this->table .
+                    ' WHERE ' .
+                    ($this->db->connect->engine === 'mysql' ? $this->caseSensitiveCol('trans') : 'trans') .
+                    ' = ? AND context = ? AND lng_source = ? AND lng_target = ? ORDER BY id ASC',
+                $str,
+                $context,
+                $lng_source,
+                $lng_target
+            );
+            foreach ($sources as $source) {
+                if ($this->translationKey($source, $context) !== $this->translationKey($sources[0], $context)) {
+                    return false;
+                }
+            }
+            return $sources[0] ?? false;
+        }
+        return $source !== '' ? $source : false;
     }
 
     function getTranslationFromDatabase(
@@ -691,41 +766,51 @@ class Data
     ) {
         $success = false;
 
-        // slug collission detection
-        if ($context === 'slug' && $trans != '') {
-            $counter = 2;
-            while (
-                $this->db->fetch_var(
-                    'SELECT COUNT(*) FROM ' .
+        $gettext = $this->getTranslationFromDatabase($str, $context, $lng_source, $lng_target);
+        if ($context === 'slug') {
+            $key = $this->translationKey((string) $str, $context);
+            $taken = [];
+            foreach (
+                $this->db->fetch_all(
+                    'SELECT id, str, trans FROM ' .
                         $this->table .
-                        ' WHERE str <> ? AND context = ? AND lng_source = ? AND lng_target = ? AND trans = ?',
-                    $str,
-                    $context ?? '',
+                        ' WHERE context = ? AND lng_source = ? AND lng_target = ? ORDER BY id ASC',
+                    $context,
                     $lng_source,
-                    $lng_target,
-                    $trans
-                ) > 0
+                    $lng_target
+                )
+                as $row
             ) {
-                if ($counter > 2) {
-                    $trans = mb_substr($trans, 0, mb_strrpos($trans, '-'));
+                if ($this->translationKey($row['str'], $context) !== $key) {
+                    $taken[$this->translationKey($row['trans'], $context)] = true;
+                } elseif (($gettext['str'] ?? null) !== (string) $str || $row['str'] === (string) $str) {
+                    if (($gettext['trans'] ?? '') === '') {
+                        $gettext = $row;
+                    } elseif (
+                        $row['trans'] !== '' &&
+                        $this->translationKey($gettext['trans'], $context) !==
+                            $this->translationKey($row['trans'], $context)
+                    ) {
+                        $this->log->generalLog('Ambiguous slug edit', $lng_source, $lng_target, $str);
+                        return false;
+                    }
                 }
-                $trans .= '-' . $counter;
-                $counter++;
+            }
+            if (
+                $trans != '' &&
+                $this->translationKey((string) $trans, $context) ===
+                    $this->translationKey($gettext['trans'] ?? '', $context)
+            ) {
+                $trans = $gettext['trans'];
+            } elseif ($trans != '') {
+                for ($counter = 2; isset($taken[$this->translationKey((string) $trans, $context)]); $counter++) {
+                    if ($counter > 2) {
+                        $trans = mb_substr($trans, 0, mb_strrpos($trans, '-'));
+                    }
+                    $trans .= '-' . $counter;
+                }
             }
         }
-
-        // get existing
-        $gettext = $this->db->fetch_row(
-            'SELECT * FROM ' .
-                $this->table .
-                ' WHERE ' .
-                $this->caseSensitiveCol('str') .
-                ' = ? AND context = ? AND lng_source = ? AND lng_target = ?',
-            $str,
-            $context ?? '',
-            $lng_source,
-            $lng_target
-        );
 
         if ($update_only === true && empty($gettext)) {
             return false;
@@ -894,14 +979,26 @@ class Data
         if ($this->settings->get('auto_add_translations') === false) {
             return;
         }
+        $key = $this->translationKey((string) $str, $context);
+        if ($context === 'slug') {
+            $existing = $this->data['cache'][$lng_source][$lng_target][$context][$key] ?? null;
+            if ($existing !== null && ($existing !== '' || $trans === '')) {
+                return;
+            }
+            if ($existing === '') {
+                $str = $this->data['cache_reverse'][$lng_source][$lng_target][$context][''][$key] ?? $str;
+            }
+        }
         // enhance meta (only add translation to previously by lookup added string)
         foreach ($meta as $meta__key => $meta__value) {
             if (
-                $meta__value['str'] === $str &&
+                ($meta__value['str'] === $str ||
+                    ($context === 'slug' && $this->translationKey((string) $meta__value['str'], $context) === $key)) &&
                 $meta__value['lng_source'] === $lng_source &&
                 $meta__value['lng_target'] === $lng_target &&
                 $meta__value['context'] === $context
             ) {
+                $meta[$meta__key]['str'] = $str;
                 $meta[$meta__key]['trans'] = $trans;
             }
         }
@@ -918,8 +1015,14 @@ class Data
                     ? $this->settings->getAutoTranslationService($lng_target)
                     : null
         ];
-        $this->data['cache'][$lng_source][$lng_target][$context ?? ''][html_entity_decode($str)] = $trans;
-        $this->data['cache_reverse'][$lng_source][$lng_target][$context ?? ''][html_entity_decode($trans)] = $str;
+        $this->data['cache'][$lng_source][$lng_target][$context ?? ''][$key] = $trans;
+        if ($context === 'slug' && $trans === '') {
+            $this->data['cache_reverse'][$lng_source][$lng_target][$context][''][$key] = $str;
+            return;
+        }
+        $this->data['cache_reverse'][$lng_source][$lng_target][$context ?? ''][
+            $this->translationKey((string) $trans, $context)
+        ] = $str;
     }
 
     function translateInlineLinks($data, &$meta = [])
@@ -1350,7 +1453,14 @@ class Data
                 [$link, $link_arguments] = $this->urlQueryArgsStripAndTranslate($link, $lng_source, $lng_target, $meta);
                 $url_parts = explode('/', $link);
                 foreach ($url_parts as $url_parts__key => $url_parts__value) {
-                    if ($this->stringShouldNotBeTranslated($url_parts__value, 'slug')) {
+                    if (
+                        $this->stringShouldNotBeTranslated($url_parts__value, 'slug') &&
+                        ($this->data['cache'][$lng_source][$lng_target]['slug'][
+                            $this->translationKey($url_parts__value, 'slug')
+                        ] ??
+                            '') ===
+                            ''
+                    ) {
                         continue;
                     }
                     $url_parts[$url_parts__key] = $this->getTranslationAndAddDynamicallyIfNeeded(
@@ -1673,19 +1783,25 @@ class Data
         - <span class="logo"></span> Hello world.
         */
 
-        [$origWithoutPrefixSuffix, $mappingTablePrefixSuffix] = $this->tags->removePrefixSuffix($orig);
+        if ($context === 'slug') {
+            $origWithoutPrefixSuffixWithoutAttributesWithoutInlineLinks = $orig;
+            $mappingTablePrefixSuffix = ['prefix' => '', 'suffix' => ''];
+            $mappingTableTags = $mappingTableInlineLinks = $mappingTableStopwords = [];
+        } else {
+            [$origWithoutPrefixSuffix, $mappingTablePrefixSuffix] = $this->tags->removePrefixSuffix($orig);
 
-        [$origWithoutPrefixSuffixWithoutAttributes, $mappingTableTags] = $this->tags->removeAttributes(
-            $origWithoutPrefixSuffix
-        );
+            [$origWithoutPrefixSuffixWithoutAttributes, $mappingTableTags] = $this->tags->removeAttributes(
+                $origWithoutPrefixSuffix
+            );
 
-        [
-            $origWithoutPrefixSuffixWithoutAttributesWithoutInlineLinks,
-            $mappingTableInlineLinks,
-            $mappingTableStopwords
-        ] = $this->tags->removeInlineLinksAndStopwords($origWithoutPrefixSuffixWithoutAttributes);
+            [
+                $origWithoutPrefixSuffixWithoutAttributesWithoutInlineLinks,
+                $mappingTableInlineLinks,
+                $mappingTableStopwords
+            ] = $this->tags->removeInlineLinksAndStopwords($origWithoutPrefixSuffixWithoutAttributes);
 
-        $mappingTableInlineLinks = $this->translateInlineLinks($mappingTableInlineLinks, $meta);
+            $mappingTableInlineLinks = $this->translateInlineLinks($mappingTableInlineLinks, $meta);
+        }
 
         // if string consists only of placeholders
         if (preg_match('/^(( )*({\d+})( )*)+$/', $origWithoutPrefixSuffixWithoutAttributesWithoutInlineLinks)) {
@@ -1932,7 +2048,13 @@ class Data
         if ($context === 'slug') {
             $counter = 2;
             while (
-                $this->getExistingTranslationReverseFromCache($trans, $lng_source, $lng_target, $context) !== false
+                $trans !== '' &&
+                $trans !== null &&
+                isset(
+                    $this->data['cache_reverse'][$lng_source][$lng_target][$context][
+                        $this->translationKey($trans, $context)
+                    ]
+                )
             ) {
                 if ($counter > 2) {
                     $trans = mb_substr($trans, 0, mb_strrpos($trans, '-'));
@@ -2168,21 +2290,14 @@ class Data
         if ($lng_target === $lng_source) {
             return true;
         }
-        if (
-            $str === '' ||
-            $str === null ||
-            !array_key_exists($lng_source, $this->data['checked_strings']) ||
-            !array_key_exists($lng_target, $this->data['checked_strings'][$lng_source]) ||
-            !array_key_exists($context ?? '', $this->data['checked_strings'][$lng_source][$lng_target]) ||
-            !array_key_exists(
-                html_entity_decode($str),
-                $this->data['checked_strings'][$lng_source][$lng_target][$context ?? '']
-            ) ||
-            $this->data['checked_strings'][$lng_source][$lng_target][$context ?? ''][html_entity_decode($str)] != '1'
-        ) {
+        if ($str === '' || $str === null) {
             return false;
         }
-        return true;
+        return ($this->data['checked_strings'][$lng_source][$lng_target][$context ?? ''][
+            $this->translationKey((string) $str, $context)
+        ] ??
+            false) ==
+            '1';
     }
 
     function getUrlTranslationInLanguage($from_lng, $to_lng, ?string $url = null)
@@ -2232,7 +2347,13 @@ class Data
         }
         if (
             $to_lng === $this->settings->getSourceLanguageCode() ||
-            $this->stringShouldNotBeTranslated($data['str_in_lng_source'], $context)
+            ($this->stringShouldNotBeTranslated($data['str_in_lng_source'], $context) &&
+                ($context !== 'slug' ||
+                    ($this->data['cache'][$this->settings->getSourceLanguageCode()][$to_lng]['slug'][
+                        $this->translationKey($data['str_in_lng_source'], 'slug')
+                    ] ??
+                        '') ===
+                        ''))
         ) {
             $data['trans'] = $data['str_in_lng_source'];
             return $data;

@@ -341,10 +341,10 @@ class Gtbabel
             $lng_source = trim(strip_tags(stripslashes(@$_POST['lng_source'])));
             $lng_target = trim(strip_tags(stripslashes(@$_POST['lng_target'])));
             $trans = stripslashes(@$_POST['trans']);
-            $this->data->editTranslation($str, $context, $lng_source, $lng_target, $trans);
+            $success = $this->data->editTranslation($str, $context, $lng_source, $lng_target, $trans);
             header('Content-Type: application/json');
             echo json_encode([
-                'success' => true
+                'success' => $success
             ]);
             die();
         }

@@ -255,7 +255,7 @@ class Host
 
     function urlIsStaticFile($url)
     {
-        return preg_match('/\.(php|html)(\?|#)?(.*)$/', rtrim($url, '/'));
+        return preg_match('/^[^?#]*\.(php|html)/', $url);
     }
 
     function responseCodeIsSuccessful()

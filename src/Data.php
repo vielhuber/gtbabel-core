@@ -1168,8 +1168,17 @@ class Data
         return $this->settings->getLabelForLanguageCode($this->getCurrentLanguageCode());
     }
 
-    function getLanguagePickerData($with_args = true, ?string $cur_url = null, $hide_active = false)
+    function getExcludedLanguages(?string $url = null): array
     {
+        return __::hook_fire('gtbabel_excluded_languages', ['url' => $url, 'languages' => []])['languages'];
+    }
+
+    function getLanguagePickerData(
+        $with_args = true,
+        ?string $cur_url = null,
+        $hide_active = false,
+        ?array $excluded = null
+    ) {
         $data = [];
         if (!$this->host->responseCodeIsSuccessful()) {
             return $data;
@@ -1177,8 +1186,10 @@ class Data
         if ($cur_url === null) {
             $cur_url = $with_args === true ? $this->host->getCurrentUrlWithArgs() : $this->host->getCurrentUrl();
         }
+        $current = $this->getCurrentLanguageCode();
+        $excluded ??= $this->getExcludedLanguages();
         foreach ($this->settings->getSelectedLanguageCodesLabels() as $languages__key => $languages__value) {
-            if ($hide_active === true && $this->getCurrentLanguageCode() === $languages__key) {
+            if (($hide_active === true && $current === $languages__key) || in_array($languages__key, $excluded, true)) {
                 continue;
             }
             if (__::hook_fire('gtbabel_hide_languagepicker_entry', $languages__key) === true) {
@@ -1187,14 +1198,17 @@ class Data
             if ($this->settings->isLanguageHidden($languages__key)) {
                 continue;
             }
-            $trans_url = $this->getUrlTranslationInLanguage($this->getCurrentLanguageCode(), $languages__key, $cur_url);
+            $trans_url = $this->getUrlTranslationInLanguage($current, $languages__key, $cur_url);
+            if ($current === $languages__key && $this->host->shouldUseLangQueryArg()) {
+                $trans_url = $this->host->appendArgToUrl($trans_url, 'lang', $current);
+            }
             $hreflang = $this->settings->getHreflangCodeForLanguage($languages__key);
             $data[] = [
                 'code' => $languages__key,
                 'hreflang' => $hreflang,
                 'label' => $languages__value,
                 'url' => $trans_url,
-                'active' => rtrim($trans_url, '/') === rtrim($cur_url, '/')
+                'active' => $current === $languages__key
             ];
         }
         return $data;
@@ -2312,14 +2326,12 @@ class Data
             return $url;
         }
         $path = $this->host->getPathWithoutPrefixFromUrl($url);
-        $path = trim(
-            trim($this->host->getBaseUrlWithPrefixForLanguageCode($to_lng), '/') .
-                '/' .
-                trim($this->getPathTranslationInLanguage($from_lng, $to_lng, $path), '/'),
-            '/'
-        );
-        if (mb_strpos($path, '?') === false && mb_strrpos($url, '/') === mb_strlen($url) - 1) {
-            $path .= '/';
+        $path =
+            $this->host->getBaseUrlWithPrefixForLanguageCode($to_lng) .
+            '/' .
+            ltrim($this->getPathTranslationInLanguage($from_lng, $to_lng, $path), '/');
+        if (strpbrk($path, '?#') === false) {
+            $path = rtrim($path, '/') . (str_ends_with($url, '/') ? '/' : '');
         }
         return $path;
     }
@@ -2450,7 +2462,8 @@ class Data
         if ($path == '') {
             return $path;
         }
-        if ($from_lng === $to_lng) {
+        $sourceLanguage = $this->settings->getSourceLanguageCode();
+        if ($from_lng === $to_lng && $from_lng === $sourceLanguage) {
             return $path;
         }
         if ($this->host->slugTranslationIsDisabledForUrl($path)) {
@@ -2458,6 +2471,26 @@ class Data
         }
         if ($this->host->urlIsStaticFile($path)) {
             return $path;
+        }
+
+        if ($from_lng === $to_lng) {
+            $length = strcspn($path, '?#');
+            $parts = explode('/', substr($path, 0, $length));
+            foreach ($parts as $key => $part) {
+                if ($part === '') {
+                    continue;
+                }
+                $source = $this->getExistingTranslationReverseFromCache($part, $sourceLanguage, $from_lng, 'slug');
+                if ($source !== false) {
+                    $parts[$key] = $this->getTranslationAndAddDynamicallyIfNeeded(
+                        $source,
+                        $sourceLanguage,
+                        $to_lng,
+                        'slug'
+                    );
+                }
+            }
+            return implode('/', $parts) . substr($path, $length);
         }
 
         // append lang parameter

@@ -752,6 +752,47 @@ class Test extends \PHPUnit\Framework\TestCase
         $this->runDiff('86.html');
     }
 
+    public function test087()
+    {
+        $this->gtbabel->config($this->getDefaultSettings());
+        $this->gtbabel->data->editTranslation('haus', 'slug', 'de', 'en', 'house');
+        $this->gtbabel->data->db->query(
+            "INSERT INTO translations (str, context, lng_source, lng_target, trans, added, checked, shared)
+             VALUES ('haus', 'slug', 'de', 'en', 'old-house', '2020-01-01', 1, 0)"
+        );
+        $this->runDiff(
+            '87.html',
+            0,
+            [
+                'languages' => $this->getLanguageSettings([['code' => 'de', 'url_prefix' => ''], ['code' => 'en']]),
+                'html_hreflang_tags' => true
+            ],
+            'en/old-house/?return=/index.php/old-house/'
+        );
+    }
+
+    public function test088()
+    {
+        __::hook_add('gtbabel_excluded_languages', function ($entry) {
+            $entry['languages'] = match ($entry['url']) {
+                'http://gtbabel.vielhuber.dev/haus/' => ['en'],
+                'http://gtbabel.vielhuber.dev/baum/' => ['de'],
+                default => []
+            };
+            return $entry;
+        });
+        $this->runDiff(
+            '88.xml',
+            0,
+            [
+                'languages' => $this->getLanguageSettings([['code' => 'de', 'url_prefix' => ''], ['code' => 'en']]),
+                'lng_target' => 'de',
+                'xml_hreflang_tags' => true
+            ],
+            '/'
+        );
+    }
+
     public function test_string_detection()
     {
         $should_translate = ['Haus', 'Sending...', 'ब्लॉग'];

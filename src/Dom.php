@@ -584,8 +584,34 @@ class Dom
             return $xml;
         }
         $this->setupDomDocument($xml);
+        $excluded = new \SplObjectStorage();
+        $this->DOMXPath->registerNamespace('xhtml', 'http://www.w3.org/1999/xhtml');
+        $hreflangs = [];
+        foreach ($this->settings->getSelectedLanguageCodes() as $code) {
+            $hreflangs[strtolower($this->settings->getHreflangCodeForLanguage($code) ?? $code)] = $code;
+        }
+        foreach ($this->DOMXPath->query('/*[name()="urlset"]/*[name()="url"]/*[name()="loc"]') as $loc) {
+            $languages = $this->data->getExcludedLanguages(trim($loc->nodeValue));
+            if (in_array($this->data->getCurrentLanguageCode(), $languages, true)) {
+                $loc->parentNode->remove();
+                continue;
+            }
+            $skip = $languages;
+            foreach ($this->DOMXPath->query('../xhtml:link[@rel="alternate" and @hreflang]', $loc) as $link) {
+                $hreflang = strtolower($link->getAttribute('hreflang'));
+                $code = $hreflangs[$hreflang] ?? $hreflang;
+                if (in_array($code, $languages, true)) {
+                    $link->remove();
+                    continue;
+                }
+                $skip[] = $code;
+            }
+            if ($skip !== []) {
+                $excluded[$loc] = $skip;
+            }
+        }
         $this->modifyXmlNodes();
-        $this->setXmlLangTags();
+        $this->setXmlLangTags($excluded);
         $xml = $this->finishDomDocument();
         return $xml;
     }
@@ -654,7 +680,7 @@ class Dom
         }
     }
 
-    function setXmlLangTags()
+    function setXmlLangTags(?\SplObjectStorage $excluded = null)
     {
         if (!$this->host->responseCodeIsSuccessful()) {
             return;
@@ -675,7 +701,8 @@ class Dom
                     'node' => $nodes__value,
                     'data' => $this->data->getLanguagePickerData(
                         false,
-                        $this->DOMXPath->query('.//*[name()=\'loc\']', $nodes__value)[0]->nodeValue
+                        $this->DOMXPath->query('.//*[name()=\'loc\']', $nodes__value)[0]->nodeValue,
+                        excluded: []
                     )
                 ];
             }
@@ -710,7 +737,11 @@ class Dom
             $nodes = $this->DOMXPath->query('//*[name()=\'loc\']');
             if (count($nodes) > 0) {
                 foreach ($nodes as $nodes__value) {
-                    $data = $this->data->getLanguagePickerData(false, $nodes__value->nodeValue);
+                    $data = $this->data->getLanguagePickerData(
+                        false,
+                        $nodes__value->nodeValue,
+                        excluded: $excluded[$nodes__value] ?? []
+                    );
                     foreach ($data as $data__value) {
                         if ($data__value['hreflang'] === null) {
                             continue;

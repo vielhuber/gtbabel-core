@@ -3,6 +3,8 @@ namespace gtbabel\core;
 
 class Log
 {
+    private const SLUG_CONFLICTS_FILE = '/slug-conflicts.hashes';
+
     public $utils;
     public $settings;
 
@@ -34,8 +36,49 @@ class Log
 
     function generalLogReset()
     {
-        if (file_exists($this->generalLogFilename())) {
-            unlink($this->generalLogFilename());
+        foreach ([$this->generalLogFilename(), $this->getLogFolder() . self::SLUG_CONFLICTS_FILE] as $filename) {
+            if (is_file($filename)) {
+                unlink($filename);
+            }
+        }
+    }
+
+    function logSlugConflicts(array $conflicts): void
+    {
+        if ($this->settings->get('log_folder') === null) {
+            return;
+        }
+        $filename = $this->getLogFolder() . self::SLUG_CONFLICTS_FILE;
+        if ($conflicts === [] && !is_file($filename)) {
+            return;
+        }
+
+        $current = [];
+        foreach ($conflicts as $conflict) {
+            $current[hash('sha256', serialize($conflict))] = $conflict;
+        }
+        $file = fopen($filename, 'c+');
+        if ($file === false) {
+            return;
+        }
+        try {
+            if (!flock($file, LOCK_EX)) {
+                return;
+            }
+            $previous = $conflicts === [] || is_file($this->generalLogFilename()) ? stream_get_contents($file) : '';
+            $hashes = implode("\n", array_keys($current));
+            if ($previous === $hashes) {
+                return;
+            }
+            $new = array_diff_key($current, array_flip(explode("\n", $previous)));
+            if ($new !== []) {
+                $this->generalLog(array_values($new));
+            }
+            rewind($file);
+            ftruncate($file, 0);
+            fwrite($file, $hashes);
+        } finally {
+            fclose($file);
         }
     }
 

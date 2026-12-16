@@ -793,6 +793,38 @@ class Test extends \PHPUnit\Framework\TestCase
         );
     }
 
+    public function test_slug_conflicts_are_logged_only_when_new()
+    {
+        $this->gtbabel->config($this->getDefaultSettings());
+        $data = $this->gtbabel->data;
+        $log = $this->gtbabel->log->generalLogFilename();
+        try {
+            $data->db->query(
+                "INSERT INTO translations (str, context, lng_source, lng_target, trans, added, checked, shared) VALUES
+                 ('haus', 'slug', 'de', 'en', 'house', '2020-01-01', 1, 0),
+                 ('haus', 'slug', 'de', 'en', 'home', '2020-01-01', 1, 0),
+                 ('heim', 'slug', 'de', 'en', 'home', '2020-01-01', 1, 0)"
+            );
+            $data->preloadDataInCache();
+            $this->gtbabel->config($this->getDefaultSettings());
+            $this->assertSame(1, substr_count(file_get_contents($log), 'Conflicting source slug'));
+            $this->assertSame(1, substr_count(file_get_contents($log), 'Conflicting translated slug'));
+
+            $data->db->query("UPDATE translations SET trans = 'house' WHERE str = 'heim'");
+            $data->preloadDataInCache();
+            $this->assertSame(1, substr_count(file_get_contents($log), 'Conflicting source slug'));
+            $this->assertSame(2, substr_count(file_get_contents($log), 'Conflicting translated slug'));
+
+            $data->db->query("UPDATE translations SET trans = 'home-page' WHERE str = 'heim'");
+            $data->preloadDataInCache();
+            $data->db->query("UPDATE translations SET trans = 'house' WHERE str = 'heim'");
+            $data->preloadDataInCache();
+            $this->assertSame(3, substr_count(file_get_contents($log), 'Conflicting translated slug'));
+        } finally {
+            $this->gtbabel->reset();
+        }
+    }
+
     public function test_string_detection()
     {
         $should_translate = ['Haus', 'Sending...', 'ब्लॉग'];

@@ -128,6 +128,7 @@ class Data
         ];
 
         if ($this->db !== null) {
+            $conflicts = [];
             $lastId = 0;
             do {
                 $result = $this->db->fetch_all(
@@ -149,7 +150,14 @@ class Data
                             $result__value['trans'] !== '' &&
                             $this->translationKey($previous, $context) !== $reverseKey
                         ) {
-                            $this->log->generalLog('Conflicting source slug', $source, $target, $key);
+                            $conflicts[] = [
+                                'Conflicting source slug',
+                                $source,
+                                $target,
+                                $key,
+                                $previous,
+                                $result__value['trans']
+                            ];
                         }
                     } else {
                         $this->data['cache'][$source][$target][$context][$key] = $result__value['trans'];
@@ -171,7 +179,14 @@ class Data
                         $previous !== null
                     ) {
                         if ($previous !== false && $this->translationKey($previous, $context) !== $key) {
-                            $this->log->generalLog('Conflicting translated slug', $source, $target, $reverseKey);
+                            $conflicts[] = [
+                                'Conflicting translated slug',
+                                $source,
+                                $target,
+                                $reverseKey,
+                                $previous,
+                                $result__value['str']
+                            ];
                             $this->data['cache_reverse'][$source][$target][$context][$reverseKey] = false;
                         }
                     } else {
@@ -180,6 +195,7 @@ class Data
                 }
                 unset($result, $result__value);
             } while ($count === 1000);
+            $this->log->logSlugConflicts($conflicts);
         }
     }
 

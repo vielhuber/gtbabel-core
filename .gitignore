@@ -1,5 +1,4 @@
 /vendor/
-composer.lock
 .env
 log.txt
 /locales/*
@@ -11,6 +10,5 @@ log.txt
 /tests/integration/data.db
 gtbabel-*-log.txt
 /node_modules/
-/package-lock.json
 *.js.map
 *.tmp-browserify*
